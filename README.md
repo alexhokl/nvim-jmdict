@@ -110,13 +110,16 @@ rebuilt automatically when the dictionary file's mtime is newer.
 
 ## Development
 
-Tests use [plenary.nvim](https://github.com/nvim-lua/plenary.nvim)'s busted
-runner and are orchestrated via [Task](https://taskfile.dev):
+Tests use the Nvim plugin test harness (`:help dev-test-plugin`). `Makefile`
+is a copy of `contrib/plugin_test.mk` from the Neovim repository. On first run,
+`make test` downloads the harness modules into `.deps/` (gitignored). Each
+test runs against a fresh Nvim.
 
 ```sh
-task test               # run the full suite
-task test:file -- tests/nvim-jmdict_spec.lua
-task clean              # remove vendored test deps
+task test
+task test-file -- test/nvim-jmdict_spec.lua
+make test NVIM_PRG=/path/to/nvim NVIM_TEST_VERSION=master
 ```
 
-The first run vendors plenary into `.deps/plenary.nvim` (gitignored).
+`NVIM_TEST_VERSION` (default `master`) should match the Nvim under test.
+Remove `.deps/` to download the harness again.

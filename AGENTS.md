@@ -31,22 +31,30 @@ on a table this size. The cache is mtime-invalidated against the source.
 
 ## Testing
 
-Tests use `plenary.busted` orchestrated via `Taskfile.yml`.
+Tests use the Nvim plugin test harness (`:help dev-test-plugin`); `Makefile`
+is a verbatim copy of `contrib/plugin_test.mk` from Neovim master.
 
 ```sh
-task test                                       # full suite
-task test:file -- tests/<spec>_spec.lua         # single file
-task clean                                      # drop vendored plenary
+task test                                   # full suite (make test)
+task test-file -- test/<spec>_spec.lua      # single file
+make test TEST_FILE=test/<spec>_spec.lua TEST_FILTER=<name>
 ```
 
-`task deps` clones plenary into `.deps/plenary.nvim` (gitignored). The headless
-runner is invoked with `tests/minimal_init.lua`; do not load tests through your
-personal Neovim config.
+`make test` downloads the harness modules into `.deps/neovim/master`
+(gitignored); remove `.deps/` to refresh them.
 
-Use `plugin._internal` (test-only surface) and `plugin._defaults_for_test()`.
-The fixture `tests/fixtures/jmdict_sample.json` is a small hand-written JMdict
-subset. Stub `vim.ui.select` to drive the picker and `vim.api.nvim_echo` in
-any test that exercises `report_error`.
+Specs are `test/*_spec.lua` and use `require("test.testutil")` (`t.describe`,
+`t.it`, `t.eq`, ...) and `require("test.functional.testnvim")()` (`n.clear`,
+`n.exec_lua`, `n.api`). Each test calls `n.clear()` for a fresh child Nvim
+started with `--clean` and appends the repo to `runtimepath`; specs that need
+`options` call `require("nvim-jmdict").setup()`. Plugin code runs in the child
+through `n.exec_lua(fn, ...)`: pass data as arguments (no upvalues) and return
+only serializable values.
+
+Use `plugin._internal` (test-only surface). The fixture
+`test/fixtures/jmdict_sample.json` is a small hand-written JMdict subset. To
+drive the picker, replace `vim.ui.select` inside the child and record its
+arguments; capture notifications with `_internal.set_notify`.
 
 ## Behaviour (agreed design)
 
