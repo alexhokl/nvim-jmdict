@@ -11,7 +11,7 @@ after the word:
 
 ## Requirements
 
-- Neovim 0.10+
+- Neovim 0.13+ (uses `vim.async`)
 - A JMdict JSON file: an array of entries shaped like
 
   ```json

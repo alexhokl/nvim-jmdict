@@ -78,9 +78,13 @@ arguments; capture notifications with `_internal.set_notify`.
 
 ## Architecture quirks
 
-- **Async picker**: handlers capture the insertion position *before* calling
-  `vim.ui.select` and insert via `nvim_buf_set_text` in the callback. Do not
-  assume the cursor is still where it started.
+- **Async picker (`vim.async`, Neovim 0.13+)**: handlers capture the
+  insertion position *before* starting a task with `run(fn)`
+  (`vim.async.run(fn):raise_on_error()`), in which `select_entry` awaits
+  `vim.ui.select` and returns the text to insert. Handlers return that task
+  so tests can `:wait()` on it. `ui_select` looks `vim.ui.select` up at call
+  time so stubs and pickers installed later are used. Do not assume the
+  cursor is still where it started.
 - **Multibyte insertion math**: the `'>` mark gives the byte offset of the
   *first byte* of the last character; `insert_after_mark` skips the full UTF-8
   codepoint width. Retest with 1/2/3/4-byte characters if you touch it.

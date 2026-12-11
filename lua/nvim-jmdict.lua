@@ -53,7 +53,7 @@ end
 -- and kana reading to the entries carrying it, in dictionary (id) order.
 
 local function file_mtime(path)
-  local stat = vim.loop.fs_stat(path)
+  local stat = vim.uv.fs_stat(path)
   if not stat then return nil end
   return stat.mtime.sec
 end
@@ -92,7 +92,7 @@ local function compact_entry(entry)
 end
 
 local function build_index_from_json(path)
-  if not vim.loop.fs_stat(path) then
+  if not vim.uv.fs_stat(path) then
     report_error({
       "Dictionary not found at " .. path,
       "Set dictionary_path in setup() to a JMdict JSON file.",
@@ -751,15 +751,26 @@ local function format_insertion(entry)
     table.concat(entry.g, M.options.gloss_separator))
 end
 
+-- Awaitable vim.ui.select; returns the choice or nil. vim.ui.select is looked
+-- up at call time so pickers (and test stubs) installed after load are used.
+local function ui_select(items, opts)
+  return vim.async.await(3, function(...) return vim.ui.select(...) end, items, opts)
+end
+
 -- Presents `entries` via vim.ui.select (always, even for a single entry) and
--- calls `callback` with the text to insert for the chosen entry.
-local function select_entry(word, entries, callback)
-  vim.ui.select(entries, {
+-- returns the text to insert for the chosen entry, or nil when cancelled.
+-- Async: must run inside a vim.async task.
+local function select_entry(word, entries)
+  local choice = ui_select(entries, {
     prompt = "JMdict: " .. word,
     format_item = format_item,
-  }, function(choice)
-    if choice then callback(format_insertion(choice)) end
-  end)
+  })
+  return choice and format_insertion(choice)
+end
+
+-- Runs `fn` in a new top-level task; errors are raised instead of swallowed.
+local function run(fn)
+  return vim.async.run(fn):raise_on_error()
 end
 
 -- ---------------------------------------------------------------------------
@@ -806,8 +817,9 @@ local function lookup_and_write_after_visual_selection()
     notify("No translation found for: " .. selected)
     return
   end
-  select_entry(selected, entries, function(text)
-    insert_after_mark(bufnr, '>', text)
+  return run(function()
+    local text = select_entry(selected, entries)
+    if text then insert_after_mark(bufnr, '>', text) end
   end)
 end
 
@@ -829,7 +841,9 @@ local function lookup_and_write_after_current_word()
   end
   local word = line:sub(col + 1, col + match_len)
   local insert_col_pre = col + match_len
-  select_entry(word, entries, function(text)
+  return run(function()
+    local text = select_entry(word, entries)
+    if not text then return end
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
     local insert_col = math.min(insert_col_pre, #cur)
     vim.api.nvim_buf_set_text(bufnr, row - 1, insert_col, row - 1, insert_col, { text })

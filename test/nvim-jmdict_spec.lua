@@ -246,7 +246,9 @@ t.describe("buffer insertion", function()
         on_choice(c and items[c] or nil, c)
       end
       if keys then vim.cmd("normal! " .. keys) end
-      internal["lookup_and_write_after_" .. h]()
+      -- The handler returns its vim.async task once the picker would open.
+      local task = internal["lookup_and_write_after_" .. h]()
+      if task then task:wait(1000) end
       return result
     end, handler, choice or false, visual_keys or false)
   end
