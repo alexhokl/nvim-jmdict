@@ -4,8 +4,10 @@ Compact context for agents working in this repo. Read before editing.
 
 ## Layout
 
-Single-file Neovim plugin. All runtime code lives in `lua/nvim-jmdict.lua`.
-There is no `plugin/` autoload directory; the plugin only activates when the
+Runtime code lives in `lua/nvim-jmdict.lua`, except the index builder:
+`lua/nvim-jmdict/build.lua` (pure: no options or notifications) builds and
+serializes the index, and `scripts/build_index.lua` runs it in a headless
+`nvim --clean -l` worker. There is no `plugin/` autoload directory; the plugin only activates when the
 user calls `require("nvim-jmdict").setup{}`.
 
 The Lua module name contains a hyphen: `require("nvim-jmdict")`. Do not rename
@@ -85,6 +87,12 @@ arguments; capture notifications with `_internal.set_notify`.
   so tests can `:wait()` on it. `ui_select` looks `vim.ui.select` up at call
   time so stubs and pickers installed later are used. Do not assume the
   cursor is still where it started.
+- **Background index build**: `load_index` is async. A fresh cache is
+  loaded synchronously (about 0.3 s); otherwise it awaits the worker via
+  `vim.system`, then loads the cache the worker wrote (temp file + rename).
+  A `vim.async.semaphore(1)` makes concurrent loads share one build. Await
+  `vim.system` through `vim.schedule_wrap`: its callback runs in a fast
+  event context, where `nvim_echo` and buffer edits fail (E5560).
 - **Multibyte insertion math**: the `'>` mark gives the byte offset of the
   *first byte* of the last character; `insert_after_mark` skips the full UTF-8
   codepoint width. Retest with 1/2/3/4-byte characters if you touch it.

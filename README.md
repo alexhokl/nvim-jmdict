@@ -90,16 +90,17 @@ require("nvim-jmdict").setup({
 
 ## How it works
 
-On the first lookup of a session the plugin decodes the dictionary, builds a
-compact index (lookup text → entries with headword, part of speech and English
-glosses) and writes it to `cache_path`. Later sessions load the cache instead
-(about 0.3 s for the full JMdict, versus about 0.75 s to build). The cache is
+On the first lookup the plugin builds a compact index (lookup text → entries
+with headword, part of speech and English glosses) from the dictionary and
+writes it to `cache_path`. The build runs in a headless Neovim in the
+background, so you can keep editing; the picker opens when it finishes. Later
+sessions load the cache instead (about 0.3 s for the full JMdict). The cache is
 rebuilt automatically when the dictionary file's mtime is newer.
 
 ## Commands
 
 - `:JmdictRebuildIndex` — delete the cache and rebuild the index from
-  `dictionary_path`.
+  `dictionary_path` in the background.
 
 ## Limitations
 

@@ -47,10 +47,16 @@ end
 -- Index loading / building
 -- ---------------------------------------------------------------------------
 
--- The index is { entries = { { h, pos, g = { gloss... } } }, keys = { [text] = { entry_idx... } } }.
--- `h` is the display headword, `pos` the first sense's part-of-speech tags,
--- `g` every English gloss of every sense in order. `keys` maps each kanji form
--- and kana reading to the entries carrying it, in dictionary (id) order.
+-- The index format is described in lua/nvim-jmdict/build.lua, which builds
+-- it. Building runs in a headless Nvim (scripts/build_index.lua) awaited with
+-- vim.async, so the editor stays responsive meanwhile.
+
+local build = require("nvim-jmdict.build")
+
+-- scripts/build_index.lua, next to this file's lua/ directory.
+local WORKER = vim.fs.joinpath(
+  vim.fs.dirname(vim.fs.dirname(vim.fs.abspath(debug.getinfo(1, "S").source:sub(2)))),
+  "scripts", "build_index.lua")
 
 local function file_mtime(path)
   local stat = vim.uv.fs_stat(path)
@@ -58,95 +64,18 @@ local function file_mtime(path)
   return stat.mtime.sec
 end
 
-local function read_file(path)
-  local f, err = io.open(path, "rb")
-  if not f then return nil, err end
-  local s = f:read("*a")
-  f:close()
-  return s
-end
-
-local function compact_entry(entry)
-  local kanji = entry.kanji and entry.kanji[1] and entry.kanji[1].text
-  local kana = entry.kana and entry.kana[1] and entry.kana[1].text
-  local headword
-  if kanji and kana then
-    headword = kanji .. "（" .. kana .. "）"
-  else
-    headword = kanji or kana or ""
-  end
-
-  local pos = ""
-  local glosses = {}
-  for i, sense in ipairs(entry.sense or {}) do
-    if i == 1 and type(sense.partOfSpeech) == "table" then
-      pos = table.concat(sense.partOfSpeech, ", ")
-    end
-    for _, gloss in ipairs(sense.gloss or {}) do
-      if (gloss.lang == nil or gloss.lang == "eng") and gloss.text then
-        glosses[#glosses + 1] = gloss.text
-      end
-    end
-  end
-  return { h = headword, pos = pos, g = glosses }
-end
-
 local function build_index_from_json(path)
-  if not vim.uv.fs_stat(path) then
-    report_error({
-      "Dictionary not found at " .. path,
-      "Set dictionary_path in setup() to a JMdict JSON file.",
-    })
-    return nil
-  end
-
-  local content, read_err = read_file(path)
-  if not content then
-    report_error({ "Failed to read " .. path, tostring(read_err) })
-    return nil
-  end
-  local ok, data = pcall(vim.json.decode, content)
-  content = nil
-  if not ok or type(data) ~= "table" then
-    report_error({ "Failed to parse " .. path, tostring(data) })
-    return nil
-  end
-
-  local entries = {}
-  local keys = {}
-  local function add_key(text, entry_idx)
-    if not text or text == "" then return end
-    local list = keys[text]
-    if not list then
-      keys[text] = { entry_idx }
-    elseif list[#list] ~= entry_idx then
-      list[#list + 1] = entry_idx
-    end
-  end
-
-  for _, entry in ipairs(data) do
-    local compact = compact_entry(entry)
-    if #compact.g > 0 then
-      entries[#entries + 1] = compact
-      local entry_idx = #entries
-      for _, k in ipairs(entry.kanji or {}) do add_key(k.text, entry_idx) end
-      for _, k in ipairs(entry.kana or {}) do add_key(k.text, entry_idx) end
-    end
-  end
-  return { entries = entries, keys = keys }
+  local idx, err = build.build(path)
+  if not idx then report_error(err) end
+  return idx
 end
 
 local function serialize_index(idx, path)
-  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
-  local f, err = io.open(path, "wb")
-  if not f then
-    notify("Could not write cache " .. path .. ": " .. tostring(err),
-      vim.log.levels.WARN)
-    return false
+  local ok, err = build.serialize(idx, path)
+  if not ok then
+    notify("Could not write cache " .. path .. ": " .. err, vim.log.levels.WARN)
   end
-  f:write(vim.json.encode(idx))
-  f:close()
-  return true
+  return ok
 end
 
 local function load_cached_index(cache_path, source_path)
@@ -154,7 +83,7 @@ local function load_cached_index(cache_path, source_path)
   local source_mtime = file_mtime(source_path)
   if not cache_mtime or not source_mtime then return nil end
   if cache_mtime < source_mtime then return nil end
-  local content = read_file(cache_path)
+  local content = build.read_file(cache_path)
   if not content then return nil end
   local ok, idx = pcall(vim.json.decode, content)
   if not ok or type(idx) ~= "table" or type(idx.entries) ~= "table"
@@ -165,26 +94,62 @@ local function load_cached_index(cache_path, source_path)
   return idx
 end
 
+-- Builds the cache in a headless Nvim and awaits it. Returns true on success.
+local function build_cache_async(source_path, cache_path)
+  notify("Building index from " .. source_path .. " (one-time, in the background)...")
+  -- vim.system's callback runs in a fast event context, where most of the API
+  -- (nvim_echo, nvim_buf_set_text, ...) is unavailable; schedule_wrap resumes
+  -- the task on the main loop instead. Returning the SystemObj lets closing
+  -- the task kill the worker.
+  local obj = vim.async.await(1, function(cb)
+    return vim.system({ vim.v.progpath, "--clean", "-l", WORKER, source_path, cache_path },
+      { text = true }, vim.schedule_wrap(cb))
+  end)
+  if obj.code ~= 0 then
+    local lines = vim.split(vim.trim(obj.stderr or ""), "\n")
+    if lines[1] == "" then lines = { "Index build failed (exit " .. obj.code .. ")." } end
+    report_error(lines)
+    return false
+  end
+  return true
+end
+
+-- Serialises index loads and builds, so concurrent lookups share one build.
+local index_lock
+
+-- Returns the index (memoised), loading a fresh cache or building it first.
+-- Async: must run inside a vim.async task.
 local function load_index(force_rebuild)
   if not force_rebuild and M._index then return M._index end
+  index_lock = index_lock or vim.async.semaphore(1)
+  return index_lock:with(function()
+    -- Another task may have loaded it while this one waited for the lock.
+    if not force_rebuild and M._index then return M._index end
 
-  local source_path = vim.fn.expand(M.options.dictionary_path)
-  local cache_path = vim.fn.expand(M.options.cache_path)
+    local source_path = vim.fn.expand(M.options.dictionary_path)
+    local cache_path = vim.fn.expand(M.options.cache_path)
 
-  if not force_rebuild then
-    local cached = load_cached_index(cache_path, source_path)
-    if cached then
-      M._index = cached
-      return cached
+    if not force_rebuild then
+      local cached = load_cached_index(cache_path, source_path)
+      if cached then
+        M._index = cached
+        return cached
+      end
     end
-  end
 
-  notify("Building index from " .. source_path .. " (one-time)...")
-  local idx = build_index_from_json(source_path)
-  if not idx then return nil end
-  serialize_index(idx, cache_path)
-  M._index = idx
-  return idx
+    if not vim.uv.fs_stat(source_path) then
+      -- Report without spawning the worker.
+      return build_index_from_json(source_path)
+    end
+    if not build_cache_async(source_path, cache_path) then return nil end
+    local idx = load_cached_index(cache_path, source_path)
+    if not idx then
+      report_error({ "Built index at " .. cache_path .. " could not be loaded." })
+      return nil
+    end
+    M._index = idx
+    return idx
+  end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -810,14 +775,14 @@ local function lookup_and_write_after_visual_selection()
   local selected = vim.trim(get_visual_selection():gsub("\n", ""))
   local bufnr = vim.api.nvim_get_current_buf()
   if selected == "" then return end
-  local idx = load_index()
-  if not idx then return end
-  local entries = find_entries(idx, selected)
-  if not entries then
-    notify("No translation found for: " .. selected)
-    return
-  end
   return run(function()
+    local idx = load_index()
+    if not idx then return end
+    local entries = find_entries(idx, selected)
+    if not entries then
+      notify("No translation found for: " .. selected)
+      return
+    end
     local text = select_entry(selected, entries)
     if text then insert_after_mark(bufnr, '>', text) end
   end)
@@ -831,17 +796,17 @@ local function lookup_and_write_after_current_word()
   local row, col = unpack(vim.api.nvim_win_get_cursor(0))
   local line = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
   if col >= #line then return end
-  local idx = load_index()
-  if not idx then return end
-  local entries, match_len = find_longest_prefix(idx, line, col + 1,
-    M.options.max_prefix_length)
-  if not entries then
-    notify("No translation found at cursor")
-    return
-  end
-  local word = line:sub(col + 1, col + match_len)
-  local insert_col_pre = col + match_len
   return run(function()
+    local idx = load_index()
+    if not idx then return end
+    local entries, match_len = find_longest_prefix(idx, line, col + 1,
+      M.options.max_prefix_length)
+    if not entries then
+      notify("No translation found at cursor")
+      return
+    end
+    local word = line:sub(col + 1, col + match_len)
+    local insert_col_pre = col + match_len
     local text = select_entry(word, entries)
     if not text then return end
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
@@ -871,11 +836,13 @@ M.setup = function(options)
   )
 
   vim.api.nvim_create_user_command("JmdictRebuildIndex", function()
-    M._index = nil
-    pcall(os.remove, vim.fn.expand(M.options.cache_path))
-    if load_index(true) then
-      notify("Index rebuilt.")
-    end
+    run(function()
+      M._index = nil
+      pcall(os.remove, vim.fn.expand(M.options.cache_path))
+      if load_index(true) then
+        notify("Index rebuilt.")
+      end
+    end)
   end, { desc = "Rebuild the JMdict lookup index" })
 end
 

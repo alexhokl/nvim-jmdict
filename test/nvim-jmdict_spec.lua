@@ -95,10 +95,23 @@ end)
 t.describe("index cache", function()
   local cache_path
 
-  -- Loads the index from FIXTURE through the cache at `cache_path`.
+  -- Loads the index from FIXTURE through the cache at `cache_path`, in a
+  -- vim.async task (building it in a headless Nvim if needed).
   local function load_index()
     return n.exec_lua(function()
-      return require("nvim-jmdict")._internal.load_index()
+      return vim.async.run(require("nvim-jmdict")._internal.load_index):wait(10000)
+    end)
+  end
+
+  -- Wraps vim.system in the child to record the commands it runs.
+  local function record_system()
+    n.exec_lua(function()
+      _G.spawned = {}
+      local system = vim.system
+      vim.system = function(cmd, ...)
+        table.insert(_G.spawned, cmd)
+        return system(cmd, ...)
+      end
     end)
   end
 
@@ -145,6 +158,73 @@ t.describe("index cache", function()
     write_file(cache_path, "garbage")
     set_mtime(cache_path, os.time() + 100)
     t.eq(nil, load_cached_index(FIXTURE))
+  end)
+
+  t.it("builds the cache in a headless Nvim running scripts/build_index.lua", function()
+    record_system()
+    local built = load_index()
+    local spawned = n.exec_lua(function() return _G.spawned end)
+    t.eq(1, #spawned)
+    t.eq({ "--clean", "-l" }, { spawned[1][2], spawned[1][3] })
+    t.matches("/scripts/build_index%.lua$", spawned[1][4])
+    t.eq({ FIXTURE, cache_path }, { spawned[1][5], spawned[1][6] })
+    t.eq(built, load_cached_index(FIXTURE))
+  end)
+
+  t.it("does not rebuild when the cache is fresh", function()
+    load_index()
+    n.exec_lua(function() require("nvim-jmdict")._index = nil end)
+    record_system()
+    load_index()
+    t.eq(0, n.exec_lua(function() return #_G.spawned end))
+  end)
+
+  t.it("shares one build between concurrent loads", function()
+    record_system()
+    local r = n.exec_lua(function()
+      local load = require("nvim-jmdict")._internal.load_index
+      local a, b = vim.async.run(load), vim.async.run(load)
+      local ia, ib = a:wait(10000), b:wait(10000)
+      return { spawned = #_G.spawned, same = ia == ib, entries = #ia.entries }
+    end)
+    t.eq(1, r.spawned)
+    t.eq(true, r.same)
+    t.ok(r.entries > 0)
+  end)
+
+  t.it("inserts the chosen entry after building the index on first use", function()
+    n.api.nvim_buf_set_lines(0, 0, -1, false, { "研究" })
+    n.api.nvim_win_set_cursor(0, { 1, 0 })
+    n.exec_lua(function()
+      vim.ui.select = function(items, _, on_choice) on_choice(items[1]) end
+      require("nvim-jmdict")._internal.lookup_and_write_after_current_word():wait(10000)
+    end)
+    t.eq({ "研究 (study; research; investigation)" }, n.api.nvim_buf_get_lines(0, 0, -1, false))
+  end)
+
+  t.it("reports a failed build and returns nil", function()
+    local dict = vim.fn.tempname()
+    write_file(dict, "[{not json")
+    local r = n.exec_lua(function(d)
+      require("nvim-jmdict").options.dictionary_path = d
+      local idx = vim.async.run(require("nvim-jmdict")._internal.load_index):wait(10000)
+      return { idx = idx, messages = vim.fn.execute("messages") }
+    end, dict)
+    os.remove(dict)
+    t.eq(nil, r.idx)
+    t.matches("Failed to parse " .. vim.pesc(dict), r.messages)
+  end)
+
+  t.it("reports a missing dictionary without starting a build", function()
+    record_system()
+    local r = n.exec_lua(function()
+      require("nvim-jmdict").options.dictionary_path = "/no/such/jmdict.json"
+      local idx = vim.async.run(require("nvim-jmdict")._internal.load_index):wait(10000)
+      return { idx = idx, spawned = #_G.spawned, messages = vim.fn.execute("messages") }
+    end)
+    t.eq(nil, r.idx)
+    t.eq(0, r.spawned)
+    t.matches("Dictionary not found at /no/such/jmdict.json", r.messages)
   end)
 end)
 
